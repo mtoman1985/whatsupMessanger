@@ -1,6 +1,13 @@
+// قراءة المتغيرات من ملف .env الموجود بجانب هذا الملف
+try {
+    const envRes = require('dotenv').config({ path: require('path').join(__dirname, '.env') });
+    if (envRes.error) console.warn('⚠️ تعذّر قراءة ملف .env:', envRes.error.message);
+} catch (e) {
+    console.warn('⚠️ حزمة dotenv غير مثبتة — نفّذ npm install، أو مرّر المتغيرات من البيئة مباشرة.');
+}
 const fs = require('fs');
 const puppeteer = require('puppeteer');
-const { Client, RemoteAuth, MessageMedia } = require('whatsapp-web.js');
+const { Client, RemoteAuth, LocalAuth, MessageMedia } = require('whatsapp-web.js');
 const mongoose = require('mongoose');
 const { MongoStore } = require('wwebjs-mongo');
 const qrcode = require('qrcode-terminal');
@@ -17,6 +24,7 @@ const app = express();
 app.use(express.json());
 
 let latestQR = '';
+let latestPairCode = '';
 let botStatus = '⏳ البوت قيد التشغيل...';
 let lastError = '';
 
@@ -285,12 +293,31 @@ async function getWorkbookRows(authClient, fileId, sheetNameKeyword) {
     return xlsx.utils.sheet_to_json(sheet, { header: 1, defval: '', raw: true });
 }
 
+// إرسال تقرير PDF مع النص كتعليق في رسالة واحدة. عند فشل واتساب يرفعه إلى درايف ويرسل الرابط مع النص. ترمي خطأ إن فشل كل شيء.
+async function sendReportDocument(whatsappClient, chatId, pdfBuffer, fileName, caption) {
+    try {
+        const media = new MessageMedia('application/pdf', pdfBuffer.toString('base64'), fileName);
+        await whatsappClient.sendMessage(chatId, media, { sendMediaAsDocument: true, caption });
+        return;
+    } catch (err) {
+        console.error('❌ فشل إرسال ملف الـ PDF عبر واتساب:', err && err.message ? err.message : err);
+    }
+    const authClient = await checkAndGetGoogleAuth();
+    if (!authClient) throw new Error('تعذر إرسال الملف ولا توجد صلاحيات درايف');
+    const drive = google.drive({ version: 'v3', auth: authClient });
+    const stream = new Readable(); stream.push(pdfBuffer); stream.push(null);
+    const file = await drive.files.create({ resource: { name: fileName, mimeType: 'application/pdf', parents: [REPORTS_FOLDER_ID] }, media: { mimeType: 'application/pdf', body: stream }, fields: 'id, webViewLink' });
+    await drive.permissions.create({ fileId: file.data.id, requestBody: { role: 'reader', type: 'anyone' } });
+    await whatsappClient.sendMessage(chatId, `${caption}\n\n⚠️ تعذر إرفاق الملف مباشرة.\n📂 رابط التقرير:\n${file.data.webViewLink}`);
+}
+
 async function sendPdf(whatsappClient, chatId, pdfBuffer, fileName) {
     try {
         const base64Data = pdfBuffer.toString('base64');
         const media = new MessageMedia('application/pdf', base64Data, fileName);
         await whatsappClient.sendMessage(chatId, media, { sendMediaAsDocument: true });
     } catch (err) {
+        console.error('❌ sendPdf: فشل إرسال الملف عبر واتساب:', err && err.message ? err.message : err);
         try {
             const authClient = await checkAndGetGoogleAuth();
             if(!authClient) throw new Error("لا توجد صلاحيات.");
@@ -322,13 +349,23 @@ function findBirthColIndex(rows) {
     return -1;
 }
 
+// ✅ يدعم سنة الميلاد فقط (مثل 1995) ويبقى يدعم التواريخ الكاملة القديمة
 function calculateAgeText(val) {
+    if (val === undefined || val === null || val === '') return '';
+    const now = new Date();
+    // سنة فقط (مثل 1995)
+    const yearOnly = normalizeDigits(val).trim();
+    if (/^\d{4}$/.test(yearOnly)) {
+        const age = now.getFullYear() - Number(yearOnly);
+        if (age < 0 || age > 120) return '';
+        return age === 0 ? 'أقل من سنة' : `${age} سنة`;
+    }
+    // تاريخ كامل قديم (للتوافق مع البيانات السابقة)
     const iso = parseDateSafely(val);
     if (!iso) return '';
     const parts = iso.split('-').map(Number);
     const y = parts[0], m = parts[1], d = parts[2];
     if (!y || !m || !d) return '';
-    const now = new Date();
     let age = now.getFullYear() - y;
     if ((now.getMonth() + 1) < m || ((now.getMonth() + 1) === m && now.getDate() < d)) age--;
     if (age < 0 || age > 120) return '';
@@ -381,11 +418,11 @@ async function searchPatientByName(patientName) {
 const PATIENT_SHEET_KEYWORD = 'Sheet2';
 const PATIENT_COL_ALIASES = {
     id: ['id'], name: ['الاسم', 'اسم المريض', 'الاسم الكامل'], phone: ['الجوال', 'رقم الجوال'], phone2: ['جوال 2', 'جوال2'],
-    gender: ['الجنس'], clinic: ['العيادة', 'عيادة'], birth: ['الميلاد', 'تاريخ الميلاد']
+    gender: ['الجنس'], clinic: ['العيادة', 'عيادة'], birth: ['الميلاد', 'تاريخ الميلاد', 'سنة الميلاد']
 };
 const PATIENT_COL_DEFAULTS = { id: 0, name: 1, phone: 2, phone2: 3, gender: 4, clinic: 5, birth: 8 };
 const PATIENT_ADD_STEPS = ['name', 'phone', 'phone2', 'gender', 'clinic', 'birth'];
-const PATIENT_FIELD_LABEL = { name: 'الاسم', phone: 'الجوال', phone2: 'جوال 2', gender: 'الجنس', clinic: 'العيادة', birth: 'تاريخ الميلاد' };
+const PATIENT_FIELD_LABEL = { name: 'الاسم', phone: 'الجوال', phone2: 'جوال 2', gender: 'الجنس', clinic: 'العيادة', birth: 'سنة الميلاد' };
 
 function normalizeDigits(text) {
     return (text || '').toString().replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d));
@@ -405,13 +442,13 @@ function normalizePhone(text) {
     return /^05\d{8}$/.test(d) ? d : null;
 }
 
+// ✅ سنة الميلاد فقط (4 أرقام)
 function parseBirthInput(text) {
-    const iso = parseDateSafely(normalizeDigits(text).trim());
-    if (!iso) return null;
-    const parts = iso.split('-').map(Number);
-    const y = parts[0], m = parts[1], d = parts[2];
-    if (!y || m < 1 || m > 12 || d < 1 || d > 31 || y < 1900 || y > new Date().getFullYear()) return null;
-    return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    const t = normalizeDigits(text).trim();
+    if (!/^\d{4}$/.test(t)) return null;
+    const y = Number(t);
+    if (y < 1900 || y > new Date().getFullYear()) return null;
+    return String(y);
 }
 
 // يتحقق من القيمة المدخلة ويحوّلها للصيغة التي تُكتب في الشيت. "-" = تخطي / مسح
@@ -444,7 +481,7 @@ function normalizePatientFieldValue(field, text) {
     if (field === 'birth') {
         if (skip) return { ok: true, value: '' };
         const iso = parseBirthInput(t);
-        if (!iso) return { ok: false, error: '❌ تاريخ غير صحيح. اكتبه هكذا: 25/03/1995' };
+        if (!iso) return { ok: false, error: '❌ سنة غير صحيحة. اكتب السنة فقط (4 أرقام) مثل: 1995' };
         return { ok: true, value: iso };
     }
     return { ok: false, error: '❌ حقل غير معروف.' };
@@ -457,7 +494,7 @@ function patientFieldPrompt(field, mode) {
         phone2: '📝 أرسل *جوال 2* (رقم آخر للمريض):',
         gender: '📝 *الجنس:*\n1️⃣ - أنثى\n2️⃣ - ذكر',
         clinic: '📝 *العيادة:*\n1️⃣ - عيادة ناصر\n2️⃣ - عيادة روني',
-        birth: '📝 أرسل *تاريخ الميلاد* (مثال: 25/03/1995):'
+        birth: '📝 أرسل *سنة الميلاد* (4 أرقام فقط، مثال: 1995):'
     }[field];
     const hint = field === 'name' ? '' : (mode === 'edit' ? '\n*(أرسل - لمسح القيمة)*' : '\n*(أرسل - للتخطي)*');
     return base + hint + '\n*(أرسل "0" للرجوع)*';
@@ -469,7 +506,7 @@ function renderPatientMgmtMenu() {
 
 function renderPatientEditMenu(p) {
     const age = calculateAgeText(p.birth);
-    return `📝 *تعديل بيانات المريض*\n👤 ${p.name}\n📱 ${p.phone}\n🏥 ${p.clinic}${age ? `\n🎂 ${age}` : ''}\n\nما الذي تريد تعديله؟\n\n1️⃣ - الاسم\n2️⃣ - الجوال\n3️⃣ - جوال 2\n4️⃣ - الجنس\n5️⃣ - العيادة\n6️⃣ - تاريخ الميلاد\n0️⃣ - ↩️ الرجوع\n\n*أرسل الرقم المطلوب:*`;
+    return `📝 *تعديل بيانات المريض*\n👤 ${p.name}\n📱 ${p.phone}\n🏥 ${p.clinic}${age ? `\n🎂 ${age}` : ''}\n\nما الذي تريد تعديله؟\n\n1️⃣ - الاسم\n2️⃣ - الجوال\n3️⃣ - جوال 2\n4️⃣ - الجنس\n5️⃣ - العيادة\n6️⃣ - سنة الميلاد\n0️⃣ - ↩️ الرجوع\n\n*أرسل الرقم المطلوب:*`;
 }
 
 function friendlySheetsError(err) {
@@ -497,7 +534,7 @@ async function getPatientsSheetContext() {
     return { sheets, title, headers, col };
 }
 
-// الأرقام تُكتب كنص (علامة ' في البداية) حتى لا يُحذف الصفر، والتاريخ بصيغة ISO ليفهمه الشيت بغض النظر عن لغته
+// الأرقام تُكتب كنص (علامة ' في البداية) حتى لا يُحذف الصفر، وسنة الميلاد تُكتب كرقم عادي
 function toCellValue(field, value) {
     if ((field === 'phone' || field === 'phone2') && value) return "'" + value;
     return value || '';
@@ -544,6 +581,7 @@ function renderMainMenu(currentUser) {
         menu += `7️⃣ - تقرير ديون المرضى (PDF للإدارة)\n`;
         menu += `8️⃣ - تعديل معلومات السكرتير الذكي (AI)\n`;
         menu += `9️⃣ - إدارة بيانات المرضى (إضافة / تعديل)\n`;
+        menu += `🔟 - إصدار بطاقة مراجعة للمريض (PDF)\n`;
     } else {
         menu += `5️⃣ - كشف اليومية التفصيلي (الخاص بك فقط)\n`;
     }
@@ -620,7 +658,7 @@ function formatDetailedReport(patient, result, currentUser) {
     result.groupedByTooth.forEach((t) => { msg += `🦷 *رقم السن:* ${t.tooth || 'عام'}\n🛠 *نوع العمل:* ${t.workTypes}\n`; if (t.agreed > 0) msg += `🤝 *المتفق عليه:* ${t.agreed} شيكل\n`; msg += `💰 *المطلوب:* ${t.required} | 💵 *المدفوع:* ${t.paid}\n〰️️〰️〰️〰️〰️〰️\n`; });
     msg += `\n📊 *الإجماليات الكلية:* \n🔸 المتفق عليه: *${result.totalAgreed} شيكل*\n🔹 المطلوب: *${result.totalRequired} شيكل*\n🔹 المدفوع: *${result.totalPaid} شيكل*\n`;
     if (result.balance > 0) msg += `🔴 *الرصيد المتبقي عليه:* *${result.balance} شيكل*\n`; else if (result.balance < 0) msg += `🔵 *رصيد مسدد بزيادة:* *${Math.abs(result.balance)} شيكل*\n`; else msg += `🟢 *الحساب مسدد بالكامل*\n`;
-    return msg + '\n\n📄 *لاستخراج هذا الكشف كملف PDF للطباعة، أرسل رقم 1*\n💡 (أرسل "0" للرجوع).';
+    return msg + '\n\n📄 *لاستخراج هذا الكشف كملف PDF للطباعة، أرسل رقم 1*\n🗂️ *لإصدار بطاقة مراجعة للمريض (PDF)، أرسل رقم 2*\n💡 (أرسل "0" للرجوع).';
 }
 
 // ورقة العيادة (الخلفية) - ضع الصورة بجانب ملف البوت باسم letterhead.jpg
@@ -675,15 +713,250 @@ function buildInvoiceHTML(patient, result) {
     <body>${pagesHtml || '<div class="page"></div>'}</body></html>`;
 }
 
+// تشغيل متصفح إنشاء الـ PDF: على ويندوز تُحذف --single-process و--no-zygote لأنها تُسقط المتصفح الثاني
+async function launchPdfBrowser() {
+    const args = ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu'];
+    if (process.platform !== 'win32') args.push('--single-process', '--no-zygote');
+    try {
+        return await puppeteer.launch({ headless: true, executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || undefined, args });
+    } catch (e) { console.error('❌ PDF browser launch error:', e.message); throw e; }
+}
+
 async function generatePDFReport(patient, result, currentUser) {
     let browser;
     try {
         const htmlContent = buildInvoiceHTML(patient, result);
-        browser = await puppeteer.launch({ headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--single-process', '--no-zygote'] });
+        browser = await launchPdfBrowser();
         const page = await browser.newPage(); await page.setContent(htmlContent, { waitUntil: 'networkidle0' });
         return await page.pdf({ format: 'A4', printBackground: true, preferCSSPageSize: true });
     } finally { if (browser) await browser.close(); }
 }
+
+// ==========================================
+// 🗂️ بطاقة المراجعة (Review Card) - مقاس A5
+// شعار العيادة (اختياري): ضع صورة بجانب ملف البوت باسم card_logo.png أو card_logo.jpg
+// ==========================================
+let CARD_LOGO_SRC = null;
+for (const fname of ['card_logo.png', 'card_logo.jpg', 'card_logo.jpeg']) {
+    try {
+        const mime = fname.endsWith('.png') ? 'image/png' : 'image/jpeg';
+        CARD_LOGO_SRC = `data:${mime};base64,${fs.readFileSync(path.join(__dirname, fname)).toString('base64')}`;
+        console.log('🖼️ تم تحميل شعار بطاقة المراجعة:', fname);
+        break;
+    } catch (e) { /* جرّب الاسم التالي */ }
+}
+
+function escHtml(s) {
+    return String(s === undefined || s === null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+// جلب كل زيارات المريض (سطر لكل زيارة) + أقرب موعد قادم من صفحة المواعيد
+async function fetchPatientVisitsForCard(patient) {
+    try {
+        const authClient = await checkAndGetGoogleAuth();
+        if (!authClient) return { error: '❌ لم يتم ربط حساب جوجل.' };
+        const patientsMap = await getPatientsMap();
+        const rows = await getWorkbookRows(authClient, MAIN_DATA_FILE_ID, 'الوارد');
+        if (!rows || rows.length <= 1) return { error: '❌ لا توجد بيانات في صفحة الوارد.' };
+
+        const targetId = (patient.id || '').toString().trim().toLowerCase();
+        const targetName = (patient.name || '').toString().trim().toLowerCase();
+        const visits = [];
+
+        for (let i = 1; i < rows.length; i++) {
+            const row = rows[i]; if (!row || row.length === 0) continue;
+            if (row[4] === 'المدفوع' || row[1] === 'التاريخ') continue;
+            const iso = parseDateSafely(row[1]); if (!iso) continue;
+
+            const rawPatientId = (row[2] || '').toString().trim().toLowerCase();
+            const mapped = patientsMap[rawPatientId];
+            const mappedName = mapped ? mapped.name.toLowerCase() : '';
+            const isMatch = (rawPatientId === targetId) || (mappedName && mappedName.includes(targetName)) || (targetName && mappedName && targetName.includes(mappedName));
+            if (!isMatch) continue;
+
+            visits.push({
+                iso,
+                tooth: (row[12] || '').toString().trim(),
+                work: (row[13] || '').toString().trim() || 'كشف ومتابعة',
+                doctor: (row[6] || '').toString().trim(),
+                agreed: parseMoney(row[10]),
+                required: parseMoney(row[3]),
+                paid: parseMoney(row[4])
+            });
+        }
+        visits.sort((a, b) => (a.iso < b.iso ? -1 : a.iso > b.iso ? 1 : 0));
+
+        // أقرب موعد قادم (من اليوم فصاعداً) من صفحة المواعيد
+        let upcoming = null;
+        try {
+            const apptRes = await fetchAppointmentsFromSheet({ targetPatient: patient });
+            const today = getStandardDateISO(new Date());
+            const future = (apptRes.data || []).filter(a => a.date && a.date >= today).sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+            if (future.length) upcoming = future[0];
+        } catch (e) { /* المواعيد اختيارية */ }
+
+        return { visits, upcoming };
+    } catch (error) { return { error: '⚠️ حدث خطأ أثناء جلب زيارات المريض.' }; }
+}
+
+function buildReviewCardHTML(patient, data) {
+    const VISITS_PER_CARD = 7;
+    const visits = data.visits || [];
+    const upcoming = data.upcoming || null;
+    const phone = (patient.phone && patient.phone !== 'غير متوفر') ? patient.phone : '';
+    const money = (n) => (n || n === 0) && n !== '' ? (Number(n) ? Number(n) : '') : '';
+    const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+    const sum = (list, key) => r2(list.reduce((a, v) => a + (Number(v[key]) || 0), 0));
+
+    // 🎨 لون المطلوب/المدفوع: أحمر = المطلوب أقل من المدفوع | أخضر = متساويان | أزرق = المطلوب أكبر من المدفوع
+    const payClass = (req, paid) => {
+        const a = r2(req), b = r2(paid);
+        if (!a && !b) return '';
+        if (a < b) return 'c-red';
+        if (a === b) return 'c-green';
+        return 'c-blue';
+    };
+
+    const toothSvg = `<svg viewBox="0 0 64 64" width="100%" height="100%"><circle cx="32" cy="32" r="30" fill="#e9e9e9" stroke="#777" stroke-width="2"/><path d="M20 20c4-5 9-3 12-1 3-2 8-4 12 1 3 5 1 11-1 16-1 5-2 12-5 12-2 0-2-7-6-7s-4 7-6 7c-3 0-4-7-5-12-2-5-4-11-1-16z" fill="#fff" stroke="#555" stroke-width="2"/></svg>`;
+    const logo = CARD_LOGO_SRC ? `<img src="${CARD_LOGO_SRC}" style="width:100%;height:100%;object-fit:contain;border-radius:50%">` : toothSvg;
+
+    const pages = [];
+    const total = Math.max(visits.length, 1);
+    for (let start = 0; start < total; start += VISITS_PER_CARD) pages.push(visits.slice(start, start + VISITS_PER_CARD));
+    if (pages.length === 0) pages.push([]);
+
+    // صف إجماليات (المتفق عليه / المطلوب / المدفوع) بنفس منطق الألوان
+    const totalsRow = (label, list, cls) => {
+        const ag = sum(list, 'agreed'), rq = sum(list, 'required'), pd = sum(list, 'paid');
+        const pc = payClass(rq, pd);
+        return `<tr class="${cls}"><td colspan="5" class="tl">${label}</td>
+            <td>${ag || ''}</td><td class="${pc}">${rq || ''}</td><td class="${pc}">${pd || ''}</td></tr>`;
+    };
+
+    const pagesHtml = pages.map((chunk, pIdx) => {
+        const isLast = pIdx === pages.length - 1;
+        let body = '';
+        for (let k = 0; k < VISITS_PER_CARD; k++) {
+            const v = chunk[k];
+            const globalIdx = pIdx * VISITS_PER_CARD + k;
+            let nextDate = '', nextWork = '';
+            if (v) {
+                const nv = visits[globalIdx + 1];
+                if (nv) { nextDate = formatDisplayDate(nv.iso); nextWork = [nv.tooth ? `سن ${nv.tooth}` : '', nv.work].filter(Boolean).join(' - '); }
+                else if (upcoming) { nextDate = formatDisplayDate(upcoming.date) + (upcoming.start ? ` (${upcoming.start})` : ''); }
+            }
+            const pc = v ? payClass(v.required, v.paid) : '';
+            body += `<tr class="visit"><td class="n">${globalIdx + 1}</td>
+                <td>${v ? escHtml(formatDisplayDate(v.iso)) : ''}</td>
+                <td>${v ? escHtml(v.tooth) : ''}</td>
+                <td class="work">${v ? escHtml(v.work) : ''}</td>
+                <td>${v ? escHtml(v.doctor) : ''}</td>
+                <td>${v ? money(v.agreed) : ''}</td>
+                <td class="${pc}">${v ? money(v.required) : ''}</td>
+                <td class="${pc}">${v ? money(v.paid) : ''}</td></tr>
+                <tr class="next"><td colspan="8"><div class="nx"><span class="lbl">الموعد القادم:</span><span class="blank f1">${escHtml(nextDate)}</span><span class="lbl">العلاج المطلوب:</span><span class="blank f2">${escHtml(nextWork)}</span></div></td></tr>`;
+        }
+
+        // إجماليات أسفل البطاقة: بطاقة واحدة = "الإجمالي"، وعند تعدد الصفحات: مجموع الصفحة + الإجمالي الكلي في الصفحة الأخيرة
+        let foot = '';
+        if (pages.length === 1) {
+            foot = totalsRow('الإجمالي', visits, 'grand');
+        } else {
+            foot = totalsRow('مجموع الصفحة', chunk, 'sub');
+            if (isLast) foot += totalsRow('الإجمالي الكلي', visits, 'grand');
+        }
+
+        return `<div class="page"><div class="card">
+            <div class="head"><div class="logo">${logo}</div>
+              <div class="title"><div class="ar">بطاقة مراجعة</div><div class="en">Review card</div></div>
+              <div class="logo">${logo}</div></div>
+            <div class="sub"><span>عيادة طب الفم والأسنان</span><span>د . حسام محمد العايدي</span></div>
+            <div class="rule"></div>
+            <div class="sub pat"><span>اسم المريض: <b class="fill" style="min-width:48mm">${escHtml(patient.name)}</b></span><span>رقم الجوال: <b class="fill" style="min-width:28mm" dir="ltr">${escHtml(phone)}</b></span></div>
+            <table>
+              <colgroup><col style="width:5mm"><col style="width:18.5mm"><col style="width:8.5mm"><col><col style="width:17mm"><col style="width:13mm"><col style="width:13mm"><col style="width:13mm"></colgroup>
+              <thead><tr><th>#</th><th>التاريخ</th><th>رقم السن</th><th>العمل المطلوب</th><th>اسم الطبيب</th><th>المتفق عليه</th><th>المبلغ المطلوب</th><th>المبلغ المدفوع</th></tr></thead>
+              <tbody>${body}</tbody>
+              <tfoot>${foot}</tfoot>
+            </table>
+            <div class="foot"><div class="phones" dir="ltr">0566800060 - 0599331114 &#9990;</div>
+            <div class="note">ملاحظة / الرجاء إحضار البطاقة عند المراجعة</div>
+            ${pages.length > 1 ? `<div class="pg">صفحة ${pIdx + 1} من ${pages.length}</div>` : ''}</div>
+        </div></div>`;
+    }).join('');
+
+    return `<!DOCTYPE html><html dir="rtl" lang="ar"><head><meta charset="UTF-8"><title>بطاقة مراجعة</title>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&display=swap');
+        @page { size: 148mm 210mm; margin: 0; }
+        * { box-sizing: border-box; }
+        html, body { margin: 0; padding: 0; background: #fff; font-family: 'Cairo', 'DejaVu Sans', sans-serif; color: #333; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+        .page { position: relative; width: 148mm; height: 209.6mm; overflow: hidden; page-break-after: always; break-after: page; }
+        .page:last-child { page-break-after: auto; break-after: auto; }
+        .card { position: absolute; inset: 5mm; border: 0.8mm solid #555; border-radius: 9mm; padding: 4mm 4mm 3mm; display: flex; flex-direction: column; }
+        .head { display: flex; align-items: center; justify-content: space-between; }
+        .logo { width: 19mm; height: 19mm; }
+        .title { text-align: center; line-height: 1.1; }
+        .title .ar { font-size: 21pt; font-weight: 800; color: #555; }
+        .title .en { font-family: 'Times New Roman', serif; font-style: italic; font-size: 17pt; color: #666; }
+        .sub { display: flex; justify-content: space-between; font-weight: 700; font-size: 9pt; margin: 1.5mm 1mm; color: #444; }
+        .sub.pat { font-weight: 400; margin: 0 0 1.5mm; }
+        .fill { display: inline-block; border-bottom: 0.25mm dotted #666; font-weight: 700; text-align: center; padding: 0 1mm; }
+        .rule { border-top: 1.2mm solid #888; margin-bottom: 1.5mm; }
+        table { width: 100%; border-collapse: collapse; table-layout: fixed; flex: 1; }
+        th { background: #eee; border: 0.3mm solid #666; font-size: 7.3pt; padding: 1.4mm 0.5mm; text-align: center; line-height: 1.2; }
+        td { border: 0.3mm solid #888; height: 7.2mm; text-align: center; font-size: 7.5pt; font-weight: 600; padding: 0 0.6mm; overflow: hidden; }
+        td.work { font-size: 7pt; }
+        tr.visit td.n { font-size: 7pt; color: #777; background: #f6f6f6; font-weight: 400; }
+        tr.next td { height: 6.3mm; background: #fafafa; font-size: 7pt; padding: 0 1.5mm; white-space: nowrap; border-bottom: 0.45mm solid #555; text-align: right; }
+        .nx { display: flex; align-items: flex-end; gap: 1.5mm; height: 100%; padding-bottom: 0.8mm; }
+        .lbl { font-weight: 800; color: #444; }
+        .blank { display: inline-block; border-bottom: 0.25mm dotted #666; height: 3.8mm; line-height: 3.6mm; font-weight: 700; overflow: hidden; }
+        .f1 { width: 30mm; flex: none; } .f2 { flex: 1; }
+        /* ألوان المطلوب/المدفوع */
+        td.c-red   { color: #c0392b; background: #fdecea; font-weight: 800; }
+        td.c-green { color: #1e8449; background: #e8f6ec; font-weight: 800; }
+        td.c-blue  { color: #1f5fbf; background: #e8f0fc; font-weight: 800; }
+        /* صفوف الإجماليات أسفل الجدول */
+        tfoot td { height: 7.5mm; background: #f1f1f1; font-size: 8.5pt; font-weight: 800; color: #222; border: 0.3mm solid #666; }
+        tfoot td.tl { text-align: center; color: #168a9a; }
+        tfoot tr.sub td { background: #f7f7f7; font-size: 7.5pt; }
+        tfoot tr.grand td { background: #e6e6e6; border-top: 0.6mm solid #555; }
+        tfoot td.c-red   { color: #c0392b; background: #fdecea; }
+        tfoot td.c-green { color: #1e8449; background: #e8f6ec; }
+        tfoot td.c-blue  { color: #1f5fbf; background: #e8f0fc; }
+        .foot { text-align: center; margin-top: 2mm; }
+        .phones { font-size: 13pt; font-weight: 800; color: #333; }
+        .note { font-size: 8.5pt; font-weight: 800; margin-top: 0.5mm; }
+        .pg { font-size: 6.5pt; color: #888; margin-top: 0.5mm; }
+    </style></head><body>${pagesHtml}</body></html>`;
+}
+
+async function generateReviewCardPDF(patient) {
+    const data = await fetchPatientVisitsForCard(patient);
+    if (data.error) throw new Error(data.error);
+    let browser;
+    try {
+        const htmlContent = buildReviewCardHTML(patient, data);
+        browser = await launchPdfBrowser();
+        const page = await browser.newPage(); await page.setContent(htmlContent, { waitUntil: 'networkidle0' });
+        return await page.pdf({ width: '148mm', height: '210mm', printBackground: true, preferCSSPageSize: true });
+    } finally { if (browser) await browser.close(); }
+}
+
+// يُنشئ البطاقة ويرسلها في واتساب
+async function replyWithReviewCard(whatsappClient, msg, patient) {
+    msg.reply('⏳ جاري إنشاء بطاقة المراجعة (PDF)...');
+    try {
+        const pdfBuffer = await generateReviewCardPDF(patient);
+        const safeName = (patient.name || 'patient').toString().replace(/[^\u0600-\u06FFa-zA-Z0-9]+/g, '_').slice(0, 30);
+        await sendPdf(whatsappClient, msg.from, pdfBuffer, `Review_Card_${safeName}_${Date.now()}.pdf`);
+    } catch (err) {
+        console.error('❌ Review card error:', err && err.stack ? err.stack : err);
+        return msg.reply('⚠️ خطأ في إصدار بطاقة المراجعة: ' + String(err && err.message ? err.message : err).slice(0, 150));
+    }
+}
+
 
 // ==========================================
 // التقرير المالي الختامي للإدارة
@@ -908,6 +1181,7 @@ async function fetchFinancialReportAdmin(filter, currentUser) {
     } catch (error) { console.error('Daily Report Error:', error); return { error: '⚠️ حدث خطأ أثناء تجميع التقرير.' }; }
 }
 
+// ✅ معدّل: كشف حالات المرضى داخل كل عيادة (قبل كشف الديون)، وإخفاء كشف الرواتب عند عدم وجودها
 async function generateClinicFinancialPDF(res) {
     let browser;
     try {
@@ -1019,48 +1293,7 @@ async function generateClinicFinancialPDF(res) {
         globalSummaryHtml += buildGlobalSummaryTable('ILS', '₪', true);
         globalSummaryHtml += buildGlobalSummaryTable('USD', '$', false);
 
-        // جدول المرضى: الاسم + المطلوب + المدفوع + المتبقي
-        const mergedPatients = {};
-        clinics.forEach(cName => {
-            Object.values(r.clinics[cName].patientDebts).forEach(p => {
-                const k = p.patient + '_' + (p.isDollar ? 'USD' : 'ILS');
-                if (!mergedPatients[k]) mergedPatients[k] = { patient: p.patient, isDollar: p.isDollar, req: 0, paid: 0 };
-                mergedPatients[k].req += p.req; mergedPatients[k].paid += p.paid;
-            });
-        });
-        const patientList = Object.values(mergedPatients);
-        if (patientList.length > 0) {
-            globalSummaryHtml += `<h3>كشف حالات المرضى (المطلوب / المدفوع / المتبقي)</h3>
-            <table>
-                <thead><tr><th>اسم المريض</th><th>المطلوب</th><th>المدفوع</th><th>المتبقي</th></tr></thead>
-                <tbody>`;
-            const pTot = { ILS: { req: 0, paid: 0 }, USD: { req: 0, paid: 0 } };
-            patientList.forEach(p => {
-                const sym = p.isDollar ? '$' : '₪';
-                const rem = p.req - p.paid;
-                const cur = p.isDollar ? 'USD' : 'ILS';
-                pTot[cur].req += p.req; pTot[cur].paid += p.paid;
-                globalSummaryHtml += `<tr>
-                    <td style="font-weight:800;">${p.patient}</td>
-                    <td style="color:#e67e22;">${fmt(p.req)} ${sym}</td>
-                    <td style="color:#2980b9;">${fmt(p.paid)} ${sym}</td>
-                    <td style="color:${rem > 0 ? '#c0392b' : '#27ae60'}; font-weight:900;">${fmt(rem)} ${sym}</td>
-                </tr>`;
-            });
-            ['ILS', 'USD'].forEach(cur => {
-                const t = pTot[cur];
-                if (t.req === 0 && t.paid === 0) return;
-                const sym = cur === 'USD' ? '$' : '₪';
-                const rem = t.req - t.paid;
-                globalSummaryHtml += `<tr style="background-color:#f4f9f9; font-weight:900;">
-                    <td style="color:#168a9a;">الإجمالي (${sym})</td>
-                    <td style="color:#e67e22;">${fmt(t.req)} ${sym}</td>
-                    <td style="color:#2980b9;">${fmt(t.paid)} ${sym}</td>
-                    <td style="color:${rem > 0 ? '#c0392b' : '#27ae60'};">${fmt(rem)} ${sym}</td>
-                </tr>`;
-            });
-            globalSummaryHtml += `</tbody></table>`;
-        }
+        // (تم حذف جدول "كشف حالات المرضى" من الملخص العام - أصبح داخل كل عيادة)
 
         globalSummaryHtml += `<div class="page-break"></div>`;
         htmlContent += globalSummaryHtml;
@@ -1098,18 +1331,20 @@ async function generateClinicFinancialPDF(res) {
             }
 
             htmlContent += `<h4>2. تفاصيل المصروفات</h4>`;
-            htmlContent += `<p style="font-weight:800; font-size:22px; margin-bottom:8px; color:#2c3e50;">كشف الرواتب والمكافآت الصادرة:</p>`;
-            if(c.salaries.length > 0) {
+
+            // كشف الرواتب: يظهر فقط عند وجود رواتب في هذه العيادة
+            if (c.salaries.length > 0) {
+                htmlContent += `<p style="font-weight:800; font-size:22px; margin-bottom:8px; color:#2c3e50;">كشف الرواتب والمكافآت الصادرة:</p>`;
                 htmlContent += `<table><thead><tr><th>الموظف</th><th>الراتب المستلم</th></tr></thead><tbody>`;
                 c.salaries.forEach(s => htmlContent += `<tr><td>${s.name}</td><td style="color:#c0392b; font-weight:800;">${s.amount} ${s.isDollar?'$':'شيكل'}</td></tr>`);
                 htmlContent += `</tbody></table>`;
-            } else { htmlContent += `<p style="text-align:center; color:#777;">لا توجد رواتب مسجلة.</p>`;}
+            }
 
             htmlContent += `<p style="font-weight:800; font-size:22px; margin-bottom:8px; color:#2c3e50;">المسحوبات والنثريات اللوجستية ومواد الأسنان والمعامل:</p>`;
             htmlContent += `<table><thead><tr><th>البيان</th><th>تفاصيل/مستلم</th><th>الإجمالي (شيكل)</th><th>الإجمالي (دولار)</th></tr></thead><tbody>`;
             EXPENSE_CATEGORIES.forEach(cat => {
                 const exp = c.expenses[cat];
-                if(exp.ILS > 0 || exp.USD > 0 || cat === 'الرواتب') {
+                if(exp.ILS > 0 || exp.USD > 0) {
                     htmlContent += `<tr><td style="font-weight:900;">${cat}</td><td>${exp.details.join(' ، ')}</td><td style="color:#c0392b;">${exp.ILS}</td><td style="color:#c0392b;">${exp.USD}</td></tr>`;
                 }
             });
@@ -1140,7 +1375,44 @@ async function generateClinicFinancialPDF(res) {
                 } else { htmlContent += `<p style="text-align:center; color:#777;">لا توجد إيرادات للأطباء مسجلة.</p>`;}
             }
 
-            htmlContent += `<h4>كشف ديون المرضى</h4>`;
+            // كشف حالات المرضى لهذه العيادة فقط (قبل كشف الديون)
+            if (!isOnlyExpenses) {
+                const pList = Object.values(c.patientDebts);
+                if (pList.length > 0) {
+                    htmlContent += `<h4>4. كشف حالات المرضى (المطلوب / المدفوع / المتبقي)</h4>
+                    <table>
+                        <thead><tr><th>اسم المريض</th><th>المطلوب</th><th>المدفوع</th><th>المتبقي</th></tr></thead>
+                        <tbody>`;
+                    const pTot = { ILS: { req: 0, paid: 0 }, USD: { req: 0, paid: 0 } };
+                    pList.forEach(p => {
+                        const sym = p.isDollar ? '$' : '₪';
+                        const cur = p.isDollar ? 'USD' : 'ILS';
+                        const rem = p.req - p.paid;
+                        pTot[cur].req += p.req; pTot[cur].paid += p.paid;
+                        htmlContent += `<tr>
+                            <td style="font-weight:800;">${p.patient}</td>
+                            <td style="color:#e67e22;">${fmt(p.req)} ${sym}</td>
+                            <td style="color:#2980b9;">${fmt(p.paid)} ${sym}</td>
+                            <td style="color:${rem > 0 ? '#c0392b' : '#27ae60'}; font-weight:900;">${fmt(rem)} ${sym}</td>
+                        </tr>`;
+                    });
+                    ['ILS', 'USD'].forEach(cur => {
+                        const t = pTot[cur];
+                        if (t.req === 0 && t.paid === 0) return;
+                        const sym = cur === 'USD' ? '$' : '₪';
+                        const rem = t.req - t.paid;
+                        htmlContent += `<tr style="background-color:#f4f9f9; font-weight:900;">
+                            <td style="color:#168a9a;">الإجمالي (${sym})</td>
+                            <td style="color:#e67e22;">${fmt(t.req)} ${sym}</td>
+                            <td style="color:#2980b9;">${fmt(t.paid)} ${sym}</td>
+                            <td style="color:${rem > 0 ? '#c0392b' : '#27ae60'};">${fmt(rem)} ${sym}</td>
+                        </tr>`;
+                    });
+                    htmlContent += `</tbody></table>`;
+                }
+            }
+
+            htmlContent += `<h4>${isOnlyExpenses ? '' : '5. '}كشف ديون المرضى</h4>`;
             if(c.debtsList.length > 0) {
                 htmlContent += `<table><thead><tr><th>اسم المريض</th><th>الطبيب المعالج</th><th>المبلغ المتبقي (دين)</th></tr></thead><tbody>`;
                 c.debtsList.forEach(d => htmlContent += `<tr><td>${d.patient}</td><td>د. ${d.doctor}</td><td style="color:#c0392b; font-weight:900;">${d.amount} ${d.isDollar?'$':'₪'}</td></tr>`);
@@ -1149,7 +1421,7 @@ async function generateClinicFinancialPDF(res) {
         });
 
         htmlContent += `</body></html>`;
-        browser = await puppeteer.launch({ headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--single-process', '--no-zygote'] });
+        browser = await launchPdfBrowser();
         const page = await browser.newPage(); await page.setContent(htmlContent, { waitUntil: 'networkidle0' }); return await page.pdf({ format: 'A4', printBackground: true });
     } finally { if (browser) await browser.close(); }
 }
@@ -1209,7 +1481,7 @@ async function generateDebtPDF(res) {
         });
 
         htmlContent += `</body></html>`;
-        browser = await puppeteer.launch({ headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--single-process', '--no-zygote'] });
+        browser = await launchPdfBrowser();
         const page = await browser.newPage(); await page.setContent(htmlContent, { waitUntil: 'networkidle0' }); return await page.pdf({ format: 'A4', printBackground: true });
     } finally { if (browser) await browser.close(); }
 }
@@ -1217,7 +1489,7 @@ async function generateDebtPDF(res) {
 // ==========================================
 // دالة تقرير الطبيب اليومي
 // ==========================================
-async function fetchDoctorDailySummary(doctorName) {
+async function fetchDoctorDailySummary(doctorName, forDateISO) {
     try {
         const authClient = await checkAndGetGoogleAuth();
         if (!authClient) return null;
@@ -1226,7 +1498,7 @@ async function fetchDoctorDailySummary(doctorName) {
         if (!incomingRows || incomingRows.length <= 1) return null;
 
         const now = new Date();
-        const todayDateISO = getStandardDateISO(now);
+        const todayDateISO = forDateISO || getStandardDateISO(now);
 
         let cases = [];
         let sumILSReq = 0, sumILSPaid = 0, sumUSDReq = 0, sumUSDPaid = 0;
@@ -1274,7 +1546,8 @@ async function fetchDoctorDailySummary(doctorName) {
         msg += `\n💡 نشكر لك جهودك، تصبح على خير!`;
         return msg;
     } catch (error) {
-        return null;
+        console.error('fetchDoctorDailySummary error:', error.message);
+        throw error; // انقطاع النت لا يجب أن يظهر للطبيب كأنه "لا توجد حالات"
     }
 }
 
@@ -1326,6 +1599,11 @@ function formatAppointmentMessage(patientName, patientPhone, appts) {
     let msg = `📅 *مواعيد المريض:* ${patientName}\n\n`;
     appts.forEach((appt, i) => { msg += `*${i + 1}. الطبيب:* ${appt.doctor}\n🗓️ *التاريخ:* ${formatDisplayDate(appt.date)}\n⏰ *الوقت:* ${appt.start}\n〰️〰️〰️〰\n`; });
     return msg + '💡 (أرسل "استعلام" للعودة).';
+}
+
+function renderQueueAddedMessage(queue) {
+    const last = queue[queue.length - 1];
+    return `✅ تمت إضافة المريض: *${last.name}*\n👥 عدد من تم اختيارهم: *${queue.length}*\n\n1️⃣ - إضافة مريض آخر ➕\n2️⃣ - إنهاء وعرض القائمة 📋`;
 }
 
 async function fetchQueueBookingReport(queueList, currentUser) {
@@ -1451,8 +1729,184 @@ async function run11PMReport(whatsappClient, testChatId, testUser) {
     }
 }
 
+// ==========================================
+// 🔁 تقرير 11 مساءً الموثوق: يحاول بلا حدود حتى يُرسل (ولو في الصباح) بتاريخ يوم العمل الصحيح
+// ==========================================
+const REPORT_STATE_FILE = path.join(__dirname, 'report_state.json');
+const REPORT_MAX_FAILS_PER_RECIPIENT = 3;
+const sleepMs = (ms) => new Promise(r => setTimeout(r, ms));
+
+function readReportState() {
+    try { const s = JSON.parse(fs.readFileSync(REPORT_STATE_FILE, 'utf8')); if (!s.reports) s.reports = {}; return s; }
+    catch (e) { return { reports: {}, fresh: true }; }
+}
+function writeReportState(s) {
+    try { delete s.fresh; fs.writeFileSync(REPORT_STATE_FILE, JSON.stringify(s)); } catch (e) { console.error('report_state write:', e.message); }
+}
+function getReportEntry(state, dateISO) {
+    if (!state.reports[dateISO]) state.reports[dateISO] = { done: false, doctorsSent: [], adminsSent: [], fails: {} };
+    return state.reports[dateISO];
+}
+function pruneReportState(state) {
+    const keys = Object.keys(state.reports).sort();
+    while (keys.length > 14) delete state.reports[keys.shift()];
+}
+
+// فحص حقيقي للإنترنت (أي رد من خوادم جوجل يعني أن النت يعمل)
+async function hasInternet() {
+    try { await fetch('https://www.googleapis.com/generate_204', { signal: AbortSignal.timeout(8000) }); return true; }
+    catch (e) { return false; }
+}
+async function isWhatsappConnected(client) {
+    try {
+        const st = await Promise.race([client.getState(), sleepMs(10000).then(() => null)]);
+        return st === 'CONNECTED';
+    } catch (e) { return false; }
+}
+// ينتظر بلا حدود حتى يتوفر النت واتصال واتساب (مرتين متتاليتين للتأكد من الثبات)
+async function waitUntilOnline(client) {
+    let lastLog = 0;
+    while (true) {
+        const net = await hasInternet();
+        const wa = net ? await isWhatsappConnected(client) : false;
+        if (net && wa) {
+            await sleepMs(10000);
+            if (await hasInternet() && await isWhatsappConnected(client)) return;
+        }
+        if (Date.now() - lastLog > 10 * 60 * 1000) { console.log(`⏳ التقرير الليلي: بانتظار... الإنترنت: ${net ? 'يعمل' : 'لا يعمل'} | واتساب: ${wa ? 'متصل' : 'غير متصل'}`); lastLog = Date.now(); }
+        await sleepMs(30000);
+    }
+}
+
+// محاولة إرسال واحدة لتقرير تاريخ محدد: ترمي خطأ عند أي فشل في جلب البيانات
+async function sendDailyReportsOnce(client, state, dateISO) {
+    await sendDailyReportsInner(client, state, dateISO);
+    const st = getReportEntry(state, dateISO);
+    const skipped = st.skipped || [];
+    const pendingDoctors = Object.keys(USERS).filter(p => USERS[p].role === 'طبيب أسنان' && !st.doctorsSent.includes(p) && !skipped.includes('doctor:' + p));
+    const pendingAdmins = Object.keys(USERS).filter(p => { const u = USERS[p]; return (u.permission === 'مسؤول' || u.permission === 'إداري' || u.name.includes('شهد') || u.name.includes('فراس')) && !st.adminsSent.includes(p) && !skipped.includes('admin:' + p); });
+    if (pendingDoctors.length || pendingAdmins.length) {
+        throw new Error(`لم يصل التقرير بعد إلى ${pendingDoctors.length} طبيب و${pendingAdmins.length} من الإدارة (إعادة المحاولة)`);
+    }
+}
+
+async function sendDailyReportsInner(client, state, dateISO) {
+    const st = getReportEntry(state, dateISO);
+    if (!isAuthValid) await checkAndGetGoogleAuth();
+    if (!isAuthValid) throw new Error('حساب جوجل غير مربوط (أرسل "ربط جوجل")');
+
+    const isLate = dateISO !== getStandardDateISO(new Date());
+    const lateNote = isLate ? `\n\n⏰ _تقرير يوم ${formatDisplayDate(dateISO)}، أُرسل متأخراً بسبب انقطاع الإنترنت._` : '';
+
+    // أخطاء مؤقتة: واتساب نفسه غير جاهز (الجلسة انفصلت/الصفحة انهارت). لا تُحسب على المستلم، ونعيد المحاولة بعد عودة الاتصال
+    const isTransientWaError = (e) => /getChat|Evaluation failed|Target closed|Session closed|Protocol error|Execution context|detached|Navigating frame|not ready|Cannot read properties of undefined|Page crashed/i.test(String((e && e.message) || e));
+    st.skipped = st.skipped || [];
+    st.sentIds = st.sentIds || [];
+    // المفاتيح الطويلة (أكثر من 13 رقماً) هي معرّفات lid وليست أرقام هواتف
+    const toChatId = (phone) => (phone.replace(/\D/g, '').length > 13 ? phone + '@lid' : phone + '@c.us');
+
+    // يرسل إلى معرّف محدد؛ نفس الشخص المكرر برقمين (970/972) لا يستلم مرتين
+    const deliver = async (kind, phone, chatId, fn) => {
+        const list = kind === 'doctor' ? st.doctorsSent : st.adminsSent;
+        const key = kind + ':' + phone;
+        try {
+            await fn(chatId);
+            st.sentIds.push(kind + '|' + chatId);
+            list.push(phone);
+        } catch (e) {
+            if (isTransientWaError(e)) {
+                console.error(`⚠️ واتساب غير جاهز أثناء الإرسال إلى ${key}: ${e.message}`);
+                writeReportState(state);
+                throw e; // يتوقف ويعيد المحاولة بعد عودة اتصال واتساب، دون تسجيل فشل على المستلم
+            }
+            st.fails[key] = (st.fails[key] || 0) + 1;
+            console.error(`فشل الإرسال إلى ${key} (محاولة ${st.fails[key]}):`, e.message);
+            if (st.fails[key] >= REPORT_MAX_FAILS_PER_RECIPIENT) { st.skipped.push(key); console.error(`⛔ تم تجاوز ${key} بعد ${st.fails[key]} محاولات (الرقم غير صالح غالباً).`); }
+        }
+        writeReportState(state);
+    };
+
+    // 1) تقارير الأطباء
+    for (const phone in USERS) {
+        const user = USERS[phone];
+        if (user.role !== 'طبيب أسنان' || st.doctorsSent.includes(phone) || st.skipped.includes('doctor:' + phone)) continue;
+        const chatId = await resolveWaChatId(client, toChatId(phone));
+        if (st.sentIds.includes('doctor|' + chatId)) { st.doctorsSent.push(phone); writeReportState(state); continue; } // وصله التقرير برقم آخر
+        const doctorMsg = await fetchDoctorDailySummary(user.name, dateISO); // يرمي خطأ عند فشل النت
+        const text = (doctorMsg || `🌙 *تقرير نهاية اليوم*\nد. ${user.name}، لا توجد حالات مسجلة باسمك ليوم ${formatDisplayDate(dateISO)}.\nتصبح على خير!`) + lateNote;
+        await deliver('doctor', phone, chatId, (id) => client.sendMessage(id, text));
+    }
+
+    // 2) التقرير المالي المجمع للإدارة (ملف PDF والنص في رسالة واحدة)
+    const admins = Object.keys(USERS).filter(phone => {
+        const u = USERS[phone];
+        return u.permission === 'مسؤول' || u.permission === 'إداري' || u.name.includes('شهد') || u.name.includes('فراس');
+    });
+    const adminDone = (p) => st.adminsSent.includes(p) || st.skipped.includes('admin:' + p);
+    if (admins.every(adminDone)) return;
+
+    const res = await fetchFinancialReportAdmin({
+        clinic: 'الكل', doctor: 'الكل',
+        dateRange: { from: dateISO, to: dateISO, label: `اليوم (${formatDisplayDate(dateISO)})` }
+    }, { name: 'النظام الآلي', permission: 'مسؤول' });
+    if (res.error) throw new Error(res.error);
+
+    const pdfBuffer = await generateClinicFinancialPDF(res); // يرمي خطأ عند الفشل ليُعاد المحاولة
+    const msgText = `🔔 *التقرير المالي المجمع (الساعة 11 مساءً)* 🔔\n\nمرفق التقرير الختامي لحركات يوم ${formatDisplayDate(dateISO)} بصيغة PDF.` + lateNote;
+
+    try { // نسخة احتياطية على الجهاز
+        const dir = path.join(__dirname, 'reports_backup');
+        if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, `Daily_Report_${dateISO}.pdf`), pdfBuffer);
+    } catch (e) { console.error('local backup:', e.message); }
+
+    for (const phone of admins) {
+        if (adminDone(phone)) continue;
+        const chatId = await resolveWaChatId(client, toChatId(phone));
+        if (st.sentIds.includes('admin|' + chatId)) { st.adminsSent.push(phone); writeReportState(state); continue; } // وصله برقم آخر
+        await deliver('admin', phone, chatId, (id) => sendReportDocument(client, id, pdfBuffer, `Daily_Report_${dateISO}.pdf`, msgText));
+    }
+}
+
+const reportRunners = {};
+// يحاول بلا حدود (لا مهلة، يعبر منتصف الليل) حتى يكتمل إرسال تقرير هذا التاريخ
+async function runDailyReportReliably(client, dateISO) {
+    if (reportRunners[dateISO]) return;
+    let state = readReportState();
+    if (getReportEntry(state, dateISO).done) return;
+    reportRunners[dateISO] = true;
+    try {
+        for (let attempt = 1; ; attempt++) {
+            await waitUntilOnline(client);
+            try {
+                state = readReportState();
+                console.log(`📤 تقرير ${dateISO}: محاولة الإرسال رقم ${attempt}...`);
+                await sendDailyReportsOnce(client, state, dateISO);
+                getReportEntry(state, dateISO).done = true;
+                pruneReportState(state); writeReportState(state);
+                console.log(`✅ تم إرسال تقرير ${dateISO} بنجاح.`);
+                return;
+            } catch (err) {
+                console.error(`❌ فشلت المحاولة ${attempt} لتقرير ${dateISO} (إعادة بعد دقيقتين):`, err.message);
+                await sleepMs(120000);
+            }
+        }
+    } finally { delete reportRunners[dateISO]; }
+}
+
 function schedule11PMReport(whatsappClient) {
-    cron.schedule('0 23 * * *', () => { run11PMReport(whatsappClient); }, { scheduled: true, timezone: "Asia/Gaza" });
+    cron.schedule('0 23 * * *', () => { runDailyReportReliably(whatsappClient, getStandardDateISO(new Date())); }, { scheduled: true, timezone: "Asia/Gaza" });
+
+    // استئناف عند التشغيل: أي تقرير غير مكتمل يُكمل، وإن كان الجهاز مطفأ وقت 11 يُرسل التقرير الفائت
+    const state = readReportState();
+    const wasFresh = !!state.fresh;
+    if (wasFresh) writeReportState(state); // أول مرة: أنشئ الملف ليعمل تعويض التقارير الفائتة لاحقاً
+    Object.keys(state.reports).forEach(d => { if (!state.reports[d].done) runDailyReportReliably(whatsappClient, d); });
+    const now = new Date();
+    let dueDate;
+    if (now.getHours() >= 23) dueDate = getStandardDateISO(now);
+    else if (!wasFresh) { const y = new Date(now); y.setDate(y.getDate() - 1); dueDate = getStandardDateISO(y); }
+    if (dueDate && !state.reports[dueDate]) runDailyReportReliably(whatsappClient, dueDate);
 }
 
 function scheduleMorningAppointments(whatsappClient) {
@@ -1514,6 +1968,12 @@ app.get('/', (req, res) => {
 });
 
 app.get('/qr', (req, res) => {
+    if (latestPairCode) {
+        return res.send(statusPage(`<h2 style="color:#168a9a;">الربط برقم الهاتف 🦷</h2>
+        <p>على الهاتف: واتساب ← الأجهزة المرتبطة ← ربط جهاز ← <b>الربط برقم الهاتف بدلاً من ذلك</b>، ثم اكتب هذا الكود:</p>
+        <div style="display:inline-block; direction:ltr; font-size:48px; letter-spacing:8px; font-weight:bold; background:white; padding:20px 30px; border-radius:10px; box-shadow:0 4px 10px rgba(0,0,0,0.1);">${latestPairCode}</div>
+        <p style="color:#777;">الكود يتجدد تلقائياً كل بضع دقائق. الصفحة تتحدث وحدها.</p>`));
+    }
     if (!latestQR) {
         return res.send(statusPage(`<h2 style="color:#168a9a;">الحالة: ${botStatus}</h2>${errBox()}<p>لا يوجد رمز QR حالياً. الصفحة تتحدث تلقائياً كل 5 ثوانٍ.</p>`));
     }
@@ -1524,13 +1984,29 @@ app.get('/qr', (req, res) => {
 });
 
 const PORT = process.env.PORT || 7861; 
-app.listen(PORT, () => { console.log(`🌍 نظام الاستقبال يعمل بنجاح على البورت ${PORT}`); });
+const server = app.listen(PORT, () => { console.log(`🌍 نظام الاستقبال يعمل بنجاح على البورت ${PORT}`); });
+server.on('error', (err) => {
+    if (err.code === 'EADDRINUSE') {
+        console.error(`❌ المنفذ ${PORT} مشغول: نسخة أخرى من البوت تعمل بالفعل.`);
+        console.error('   أغلق النسخة القديمة (أو نفّذ: taskkill /F /IM node.exe على ويندوز) ثم أعد التشغيل.');
+        console.error('   أو غيّر المنفذ في ملف .env: PORT=7862');
+        lastError = `المنفذ ${PORT} مشغول — نسخة أخرى من البوت تعمل`;
+        botStatus = `❌ المنفذ ${PORT} مشغول (نسخة أخرى تعمل)`;
+        // إيقاف العملية كي لا يظل السجل يتكرر بلا فائدة
+        setTimeout(() => process.exit(1), 1500);
+    } else {
+        console.error('❌ خطأ في تشغيل خادم الويب:', err.message);
+        lastError = err.message;
+    }
+});
 
 // ==========================================
 // 🔌 الاتصال بقاعدة بيانات MongoDB وتجهيز RemoteAuth
 // (ضع الرابط في Render ← Environment باسم MONGODB_URI ولا تكتبه في الكود)
 // ==========================================
-const MONGODB_URI = process.env.MONGODB_URI;
+const MONGODB_URI = (process.env.MONGODB_URI || '').trim();
+// دعم الاسم البديل MONGO_URI (يُستخدم في بعض المنصات)
+if (!MONGODB_URI && process.env.MONGO_URI) process.env.MONGODB_URI = process.env.MONGO_URI.trim();
 
 // وضع خفيف (افتراضي): يقلل استهلاك الذاكرة. للتعطيل ضع LITE_MODE=0
 const LITE_ARGS = (process.env.LITE_MODE === '0') ? [] : [
@@ -1542,6 +2018,39 @@ const LITE_ARGS = (process.env.LITE_MODE === '0') ? [] : [
     '--disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints'
 ];
 
+// حفظ جلسة واتساب: على ويندوز نستخدم LocalAuth (مجلد .wwebjs_auth على الجهاز) لأن RemoteAuth يفشل هناك (RemoteAuth.zip)
+// للتحكم يدوياً: WA_AUTH=local أو WA_AUTH=remote
+const USE_LOCAL_AUTH = process.env.WA_AUTH === 'local' || (process.env.WA_AUTH !== 'remote' && process.platform === 'win32');
+const WA_LOCAL_AUTH_DIR = path.join(__dirname, '.wwebjs_auth');
+const RESET_FLAG_FILE = path.join(__dirname, '.reset_done');
+
+// أرقام فلسطين قد تكون مسجلة في واتساب بمفتاح 972 بدل 970 (والعكس): نبحث عن المعرّف الصحيح قبل كل إرسال
+const waIdCache = new Map();
+function swapPalPrefix(p) {
+    if (p.startsWith('970')) return '972' + p.slice(3);
+    if (p.startsWith('972')) return '970' + p.slice(3);
+    return null;
+}
+async function resolveWaChatId(client, chatId) {
+    if (typeof chatId !== 'string' || !chatId.endsWith('@c.us')) return chatId;
+    if (waIdCache.has(chatId)) return waIdCache.get(chatId);
+    const phone = chatId.split('@')[0];
+    const candidates = [phone];
+    const alt = swapPalPrefix(phone);
+    if (alt) candidates.push(alt);
+    for (const c of candidates) {
+        try {
+            const id = await client.getNumberId(c);
+            if (id && id._serialized) { waIdCache.set(chatId, id._serialized); return id._serialized; }
+        } catch (e) { /* نجرب الاحتمال التالي */ }
+    }
+    return chatId;
+}
+function patchClientSend(client) {
+    const orig = client.sendMessage.bind(client);
+    client.sendMessage = async (chatId, ...rest) => orig(await resolveWaChatId(client, chatId), ...rest);
+}
+
 function startBot() {
     botStatus = '⏳ جاري الاتصال بـ MongoDB...';
     mongoose.connect(MONGODB_URI, { serverSelectionTimeoutMS: 20000 }).then(async () => {
@@ -1549,7 +2058,11 @@ function startBot() {
         botStatus = '⏳ تم الاتصال بـ MongoDB، جاري تشغيل واتساب...';
 
         // لحذف جلسة واتساب التالفة: ضع RESET_WA_SESSION=1 في المتغيرات، انشر مرة، ثم احذف المتغير
-        if (process.env.RESET_WA_SESSION === '1') {
+        if (process.env.RESET_WA_SESSION === '1' && fs.existsSync(RESET_FLAG_FILE)) {
+            console.log('ℹ️ RESET_WA_SESSION=1 نُفّذ سابقاً ولن يُكرَّر (لإعادة التصفير احذف الملف .reset_done أو غيّر القيمة إلى 0).');
+        } else if (process.env.RESET_WA_SESSION === '1') {
+            try { fs.writeFileSync(RESET_FLAG_FILE, new Date().toISOString()); } catch (e) {}
+            try { if (USE_LOCAL_AUTH) { fs.rmSync(WA_LOCAL_AUTH_DIR, { recursive: true, force: true }); console.log('🗑️ تم حذف الجلسة المحلية .wwebjs_auth'); } } catch (e) { console.error('local reset:', e.message); }
             try {
                 const cols = await mongoose.connection.db.listCollections().toArray();
                 for (const c of cols) {
@@ -1561,10 +2074,12 @@ function startBot() {
         const store = new MongoStore({ mongoose: mongoose });
 
         const client = new Client({
-            authStrategy: new RemoteAuth({
-                store: store,
-                backupSyncIntervalMs: 300000 // مزامنة الجلسة السحابية كل 5 دقائق
-            }),
+            authStrategy: USE_LOCAL_AUTH
+                ? new LocalAuth({ dataPath: WA_LOCAL_AUTH_DIR })
+                : new RemoteAuth({
+                    store: store,
+                    backupSyncIntervalMs: 300000 // مزامنة الجلسة السحابية كل 5 دقائق
+                }),
             puppeteer: {
                 headless: true,
                 executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || undefined,
@@ -1574,8 +2089,7 @@ function startBot() {
                     '--disable-dev-shm-usage',
                     '--disable-accelerated-2d-canvas',
                     '--no-first-run',
-                    '--no-zygote',
-                    '--single-process',
+                    ...(process.platform === 'win32' ? [] : ['--no-zygote', '--single-process']),
                     '--disable-gpu',
                     '--disable-software-rasterizer',
                     '--mute-audio',
@@ -1593,7 +2107,17 @@ function startBot() {
             },
             // المعالج المجاني بطيء: بلا مهلة للمصادقة وبلا حد لتجديد QR
             authTimeoutMs: 0,
-            qrMaxRetries: 0
+            qrMaxRetries: 0,
+            // الربط برقم الهاتف بدل الباركود: ضع WA_PAIR_PHONE بالأرقام فقط مع مفتاح الدولة (بدون + أو 00)
+            ...(process.env.WA_PAIR_PHONE ? { pairWithPhoneNumber: { phoneNumber: String(process.env.WA_PAIR_PHONE).replace(/\D/g, ''), showNotification: true, intervalMs: 180000 } } : {})
+        });
+
+        patchClientSend(client);
+
+        client.on('code', (code) => {
+            latestPairCode = code;
+            botStatus = '📱 اكتب كود الربط في واتساب: ' + code;
+            console.log('\n🔑 كود الربط برقم الهاتف:', code, '(واتساب ← الأجهزة المرتبطة ← ربط جهاز ← الربط برقم الهاتف)');
         });
 
         client.on('qr', (qr) => {
@@ -1637,7 +2161,7 @@ function startBot() {
                     catch (e) { console.error('STATE ERR (الجلسة/المتصفح لا يستجيب):', e.message); }
                 }, 60000);
             }
-            latestQR = '';
+            latestQR = ''; latestPairCode = '';
             lastError = '';
             if (fs.existsSync('qr_code.txt')) fs.unlinkSync('qr_code.txt');
 
@@ -1660,6 +2184,21 @@ function startBot() {
         client.on('disconnected', (reason) => {
             botStatus = '🔴 منقطع: ' + reason;
             console.log('🔴 تم قطع الاتصال بالواتساب:', reason);
+            if (String(reason).toUpperCase() === 'LOGOUT') {
+                // فُصل الجهاز من الهاتف: نغلق المتصفح ونحذف الجلسة المحلية ثم نخرج ليعيد pm2 التشغيل ويطلب كود ربط جديد
+                console.log('🔓 تم تسجيل الخروج من واتساب (ربما أُزيل الجهاز من الأجهزة المرتبطة). إعادة تشغيل لطلب ربط جديد...');
+                (async () => {
+                    try { await client.destroy(); } catch (e) {}
+                    await sleepMs(3000);
+                    if (USE_LOCAL_AUTH) {
+                        for (let i = 0; i < 5; i++) {
+                            try { fs.rmSync(WA_LOCAL_AUTH_DIR, { recursive: true, force: true }); break; } catch (e) { await sleepMs(2000); }
+                        }
+                    }
+                    process.exit(0);
+                })();
+                return;
+            }
             setTimeout(() => {
                 client.initialize().catch(err => { lastError = err.message; console.error('Re-init error:', err); });
             }, 5000);
@@ -1671,6 +2210,10 @@ client.on('message_create', async msg => {
         let senderPhone = (msg.author || msg.from).split('@')[0];
         if (senderPhone.includes(':')) senderPhone = senderPhone.split(':')[0];
 
+        // محادثة "أنا" (رسالة من هاتفك المربوط إلى نفسك): from = رقمك الحقيقي، أما author/to فمعرّف lid
+        const isSelfChat = msg.fromMe && (msg.to === msg.from || (msg.author && msg.to === msg.author));
+        if (isSelfChat && msg.from && msg.from.endsWith('@c.us')) senderPhone = msg.from.split('@')[0];
+
         const text = msg.body ? msg.body.trim() : '';
 
         // 🛠️ أداة الفحص السريعة لمعرفة رقمك
@@ -1679,7 +2222,7 @@ client.on('message_create', async msg => {
             return msg.reply(`📱 رقمك الذي يقرؤه البوت هو:\n*${senderPhone}*\n\nحالة الرقم في النظام:\n${isReg}`);
         }
 
-        if (msg.fromMe && msg.to !== msg.from) {
+        if (msg.fromMe && !isSelfChat) {
             let targetPhone = msg.to.split('@')[0];
             if (targetPhone.includes(':')) targetPhone = targetPhone.split(':')[0];
             if (!USERS[targetPhone] || (USERS[targetPhone].permission !== 'مسؤول' && USERS[targetPhone].permission !== 'إداري')) return;
@@ -1688,6 +2231,14 @@ client.on('message_create', async msg => {
         const botSignatures = ['الرجاء اختيار الخدمة', 'أرسل الرقم المطلوب', '💡', '✅', '❌', '📋', '🦷', '⏳', '📅', '👨‍⚕️', '🗓️', '🔤', '📝', '🔔', '📄', '📊', '🛒', '🏥', '☀️', '⚠️', '🌐', '🌙'];
         if (msg.fromMe && botSignatures.some(sig => text.includes(sig))) return;
 
+        // مرسل بمعرّف lid غير مسجّل: نحاول استخراج رقمه الحقيقي من جهة الاتصال
+        if (!USERS[senderPhone] && !msg.fromMe && (msg.author || msg.from || '').endsWith('@lid')) {
+            try {
+                const contact = await msg.getContact();
+                const realNum = String((contact && contact.number) || '').replace(/\D/g, '');
+                if (realNum && USERS[realNum]) senderPhone = realNum;
+            } catch (e) { /* نتابع بالمعرّف كما هو */ }
+        }
         const currentUser = USERS[senderPhone];
         const isAdmin = (currentUser && (currentUser.permission === 'مسؤول' || currentUser.permission === 'إداري'));
         console.log('👤 USER', senderPhone, '=>', currentUser ? (currentUser.name + ' / ' + currentUser.permission) : '❌ غير مسجل في USERS', '| state:', userState[senderPhone] || '-');
@@ -1724,6 +2275,28 @@ client.on('message_create', async msg => {
             } catch (err) { return msg.reply('❌ فشل الربط: ' + err.message + '\n\n💡 أرسل "ربط جوجل" للحصول على رابط جديد.'); }
         }
         
+        // 📤 إرسال تقرير 11 يدوياً لكل الأطباء والإدارة: "إرسال تقرير أمس" أو "إرسال تقرير اليوم"
+        const manualReportMatch = text.replace(/\s+/g, ' ').match(/^[اإأآ]رسال تقرير (?:ال)?(أمس|امس|اليوم)( للإدارة| كامل)?$/);
+        if (isAdmin && manualReportMatch) {
+            const d = new Date(); if (manualReportMatch[1] !== 'اليوم') d.setDate(d.getDate() - 1);
+            const dateISO = getStandardDateISO(d);
+            const mode = (manualReportMatch[2] || '').trim();
+            console.log('📤 أمر إرسال تقرير يدوي من', senderPhone, '->', manualReportMatch[1], mode);
+            const st = readReportState();
+            if (mode === 'كامل') {
+                delete st.reports[dateISO];
+            } else {
+                const ent = getReportEntry(st, dateISO);
+                ent.done = false; ent.fails = {}; ent.skipped = [];
+                if (mode === 'للإدارة') { ent.adminsSent = []; ent.sentIds = (ent.sentIds || []).filter(x => !x.startsWith('admin|')); }
+            }
+            writeReportState(st);
+            const what = mode === 'كامل' ? 'لجميع الأطباء والإدارة من جديد' : (mode === 'للإدارة' ? 'للإدارة من جديد' : 'لمن لم يصلهم بعد');
+            await msg.reply(`⏳ سيُرسل تقرير ${formatDisplayDate(dateISO)} ${what}، وسيعيد المحاولة حتى ينجح.`);
+            runDailyReportReliably(client, dateISO);
+            return;
+        }
+
         // 🧪 اختبار تقرير الساعة 11: يُرسل لك أنت فقط (للإدارة)
         if (isAdmin && (text === 'اختبار التقرير' || text === 'اختبار تقرير 11')) {
             await msg.reply('⏳ جاري تشغيل اختبار تقرير الساعة 11 (سيصلك أنت فقط)...');
@@ -1771,10 +2344,11 @@ client.on('message_create', async msg => {
             if (!currentState || currentState === 'MENU') { userState[senderPhone] = 'MENU'; return msg.reply(renderMainMenu(currentUser)); }
             if (currentState === 'PAT_MGMT_MENU') { userState[senderPhone] = 'MENU'; delete patientForm[senderPhone]; return msg.reply(renderMainMenu(currentUser)); }
             if (typeof currentState === 'string' && currentState.startsWith('PAT_')) { userState[senderPhone] = 'PAT_MGMT_MENU'; patientForm[senderPhone] = {}; return msg.reply(renderPatientMgmtMenu()); }
-            if (['WAITING_NAME', 'APPT_MAIN_MENU', 'CLINICAL_SINGLE_INPUT', 'QUEUE_SEARCH_INPUT', 'QUEUE_ACTION_MENU', 'DAILY_CLINIC_SELECT', 'FINANCIAL_CLINIC_SELECT', 'DEBT_CLINIC_SELECT', 'WAITING_AI_INFO'].includes(currentState)) { userState[senderPhone] = 'MENU'; userSelectedQueue[senderPhone] = []; dailyFilters[senderPhone] = {}; financialFilters[senderPhone] = {}; return msg.reply(renderMainMenu(currentUser)); }
+            if (['WAITING_NAME', 'APPT_MAIN_MENU', 'CLINICAL_SINGLE_INPUT', 'QUEUE_SEARCH_INPUT', 'QUEUE_ACTION_MENU', 'DAILY_CLINIC_SELECT', 'FINANCIAL_CLINIC_SELECT', 'DEBT_CLINIC_SELECT', 'WAITING_AI_INFO', 'CARD_INPUT'].includes(currentState)) { userState[senderPhone] = 'MENU'; userSelectedQueue[senderPhone] = []; dailyFilters[senderPhone] = {}; financialFilters[senderPhone] = {}; return msg.reply(renderMainMenu(currentUser)); }
             if (currentState === 'CLINICAL_SINGLE_DATE_MENU') { userState[senderPhone] = 'CLINICAL_SINGLE_INPUT'; delete userStateData[senderPhone]; return msg.reply('🔤 الرجاء إرسال *اسم المريض*:\n*(أرسل "0" للرجوع)*'); }
             if (currentState === 'CLINICAL_SINGLE_CUSTOM_DATE' || currentState === 'CLINICAL_SINGLE_ACTION') { userState[senderPhone] = 'CLINICAL_SINGLE_DATE_MENU'; return msg.reply(renderPatientDateRangeMenu(userStateData[senderPhone].patient.name)); }
             if (currentState === 'CLINICAL_SINGLE_SELECT') { userState[senderPhone] = 'CLINICAL_SINGLE_INPUT'; delete userSearchResults[senderPhone]; return msg.reply('🔤 الرجاء إرسال *اسم المريض*:\n*(أرسل "0" للرجوع)*'); }
+            if (currentState === 'CARD_SELECT') { userState[senderPhone] = 'CARD_INPUT'; delete userSearchResults[senderPhone]; return msg.reply('🔤 الرجاء إرسال *اسم المريض*:\n*(أرسل "0" للرجوع)*'); }
             if (currentState === 'QUEUE_SELECT_PATIENT') { userState[senderPhone] = 'QUEUE_SEARCH_INPUT'; delete userSearchResults[senderPhone]; return msg.reply('🔤 الرجاء إرسال *اسم المريض*:\n*(أرسل "0" للرجوع)*'); }
             if (currentState === 'APPT_PATIENT_SEARCH_INPUT') { userState[senderPhone] = 'APPT_MAIN_MENU'; return msg.reply(renderApptMainMenu()); }
             if (currentState === 'APPT_PATIENT_SELECT') { userState[senderPhone] = 'APPT_PATIENT_SEARCH_INPUT'; delete userSearchResults[senderPhone]; return msg.reply('🔤 الرجاء إرسال *اسم المريض*:\n*(أرسل "0" للرجوع)*'); }
@@ -1831,6 +2405,10 @@ client.on('message_create', async msg => {
                 if (isAdmin) { userState[senderPhone] = 'PAT_MGMT_MENU'; patientForm[senderPhone] = {}; return msg.reply(renderPatientMgmtMenu()); }
                 else return msg.reply('❌ عذراً، مخصصة للإدارة فقط.');
             }
+            else if (text === '10') {
+                if (isAdmin) { userState[senderPhone] = 'CARD_INPUT'; return msg.reply('🗂️ *إصدار بطاقة مراجعة*\n\n🔤 الرجاء إرسال *اسم المريض*:\n*(أرسل "0" للرجوع)*'); }
+                else return msg.reply('❌ عذراً، مخصصة للإدارة فقط.');
+            }
             else { return msg.reply('❌ اختيار غير صحيح، أرسل الرقم المطلوب من القائمة.'); }
         }
 
@@ -1862,7 +2440,7 @@ client.on('message_create', async msg => {
                 if (form.step < PATIENT_ADD_STEPS.length) return msg.reply(patientFieldPrompt(PATIENT_ADD_STEPS[form.step], 'add'));
                 userState[senderPhone] = 'PAT_ADD_CONFIRM';
                 let sum = `📋 *مراجعة بيانات المريض الجديد*\n═══════════════════\n`;
-                sum += `👤 الاسم: ${form.name}\n📱 الجوال: ${form.phone || '-'}\n📱 جوال 2: ${form.phone2 || '-'}\n⚧ الجنس: ${form.gender || '-'}\n🏥 العيادة: ${form.clinic || '-'}\n🎂 الميلاد: ${form.birth ? formatDisplayDate(form.birth) : '-'}\n`;
+                sum += `👤 الاسم: ${form.name}\n📱 الجوال: ${form.phone || '-'}\n📱 جوال 2: ${form.phone2 || '-'}\n⚧ الجنس: ${form.gender || '-'}\n🏥 العيادة: ${form.clinic || '-'}\n🎂 سنة الميلاد: ${form.birth || '-'}\n`;
                 if (form.duplicate) sum += `\n⚠️ *تنبيه:* يوجد مريض مسجل بنفس الاسم مسبقاً!\n`;
                 sum += `\n1️⃣ - حفظ ✅\n2️⃣ - إلغاء ❌\n\n*أرسل الرقم المطلوب:*`;
                 return msg.reply(sum);
@@ -1939,6 +2517,19 @@ client.on('message_create', async msg => {
             fs.writeFileSync('ai_info.txt', text, 'utf8'); userState[senderPhone] = 'IDLE'; return msg.reply('✅ تم تحديث تعليمات الذكاء الاصطناعي بنجاح!\n💡 (أرسل "استعلام" للعودة).');
         }
 
+        if (userState[senderPhone] === 'CARD_INPUT') {
+            if (!isAdmin) { userState[senderPhone] = 'MENU'; return msg.reply('❌ هذه الخدمة مخصصة للإدارة فقط.'); }
+            msg.reply('⏳ جاري البحث...'); const result = await searchPatientByName(text);
+            if (result.error) return msg.reply(result.error); if (result.matches.length === 0) return msg.reply('❌ غير موجود.');
+            if (result.matches.length === 1) { userState[senderPhone] = 'IDLE'; return await replyWithReviewCard(client, msg, result.matches[0]); }
+            userState[senderPhone] = 'CARD_SELECT'; userSearchResults[senderPhone] = result.matches.slice(0, 30);
+            let listMsg = `✅ *تم العثور على أكثر من مريض:*\n\n`; userSearchResults[senderPhone].forEach((p, i) => listMsg += `*${i + 1}.* ${p.name}\n`); return msg.reply(listMsg + `\n*0.* ↩️ الرجوع`);
+        }
+        if (userState[senderPhone] === 'CARD_SELECT') {
+            const matches = userSearchResults[senderPhone] || []; const i = parseInt(text) - 1; if (isNaN(i) || i < 0 || i >= matches.length) return msg.reply('❌ غير صحيح.');
+            const chosen = matches[i]; userState[senderPhone] = 'IDLE'; delete userSearchResults[senderPhone];
+            return await replyWithReviewCard(client, msg, chosen);
+        }
         if (userState[senderPhone] === 'CLINICAL_SINGLE_INPUT') {
             msg.reply('⏳ جاري البحث...'); const result = await searchPatientByName(text);
             if (result.error) return msg.reply(result.error); if (result.matches.length === 0) return msg.reply('❌ غير موجود.');
@@ -1971,7 +2562,10 @@ client.on('message_create', async msg => {
                 try {
                     const pdfBuffer = await generatePDFReport(data.patient, data.clinicalRes, currentUser);
                     await sendPdf(client, msg.from, pdfBuffer, `Medical_Invoice_${Date.now()}.pdf`);
-                } catch (err) { return msg.reply('⚠️ خطأ في إصدار الـ PDF'); }
+                } catch (err) { console.error('❌ PDF invoice error:', err && err.stack ? err.stack : err); return msg.reply('⚠️ خطأ في إصدار الـ PDF: ' + String(err && err.message ? err.message : err).slice(0, 150)); }
+            } else if (text === '2') {
+                const data = userStateData[senderPhone]; if (!data) return msg.reply('❌ انتهت الجلسة.');
+                return await replyWithReviewCard(client, msg, data.patient);
             } else return msg.reply('❌ غير صحيح.');
         }
 
@@ -2083,7 +2677,7 @@ client.on('message_create', async msg => {
             if (result.error) return msg.reply(result.error); if (result.matches.length === 0) return msg.reply('❌ غير موجود.');
             if (result.matches.length === 1) {
                 if (!userSelectedQueue[senderPhone]) userSelectedQueue[senderPhone] = []; userSelectedQueue[senderPhone].push(result.matches[0]); userState[senderPhone] = 'QUEUE_ACTION_MENU';
-                return msg.reply(`✅ تمت الإضافة!\n👥 العدد: *${userSelectedQueue[senderPhone].length}*\n1️⃣ إضافة آخر ➕\n2️⃣ إنهاء وعرض 📋`);
+                   return msg.reply(renderQueueAddedMessage(userSelectedQueue[senderPhone]));
             }
             userState[senderPhone] = 'QUEUE_SELECT_PATIENT'; userSearchResults[senderPhone] = result.matches;
             let listMsg = `✅ *مريض متعدد:*\n\n`; result.matches.forEach((p, i) => listMsg += `*${i + 1}.* ${p.name}\n`); return msg.reply(listMsg + `\n*0.* ↩️ الرجوع`);
@@ -2092,7 +2686,7 @@ client.on('message_create', async msg => {
             const matches = userSearchResults[senderPhone]; const i = parseInt(text) - 1; if (isNaN(i) || i < 0 || i >= matches.length) return msg.reply('❌ غير صحيح.');
             if (!userSelectedQueue[senderPhone]) userSelectedQueue[senderPhone] = []; userSelectedQueue[senderPhone].push(matches[i]);
             delete userSearchResults[senderPhone]; userState[senderPhone] = 'QUEUE_ACTION_MENU';
-            return msg.reply(`✅ تمت الإضافة!\n👥 العدد: *${userSelectedQueue[senderPhone].length}*\n1️⃣ إضافة آخر ➕\n2️⃣ إنهاء وعرض 📋`);
+            return msg.reply(renderQueueAddedMessage(userSelectedQueue[senderPhone]));
         }
         if (userState[senderPhone] === 'QUEUE_ACTION_MENU') {
             if (text === '1') { userState[senderPhone] = 'QUEUE_SEARCH_INPUT'; return msg.reply('🔤 أرسل اسم المريض التالي:'); }
@@ -2108,11 +2702,20 @@ client.on('message_create', async msg => {
 });
 
 
-        client.initialize().catch(err => {
-            botStatus = '❌ فشل تشغيل المتصفح/واتساب';
-            lastError = err.message;
-            console.error('INIT ERROR:', err);
-        });
+        // تشغيل واتساب مع إعادة المحاولة تلقائياً (لا يتوقف عند أول فشل كـ "Waiting failed: 30000ms")
+        const initWithRetry = async (attempt) => {
+            try {
+                await client.initialize();
+            } catch (err) {
+                botStatus = `❌ فشل تشغيل المتصفح/واتساب (محاولة ${attempt}) - إعادة المحاولة بعد 30 ثانية`;
+                lastError = err.message;
+                console.error(`INIT ERROR (محاولة ${attempt}):`, err.message);
+                try { await client.destroy(); } catch (e) { /* قد لا يكون المتصفح بدأ أصلاً */ }
+                await sleepMs(30000);
+                return initWithRetry(attempt + 1);
+            }
+        };
+        initWithRetry(1);
 
     }).catch(err => {
         botStatus = '❌ فشل الاتصال بـ MongoDB';
