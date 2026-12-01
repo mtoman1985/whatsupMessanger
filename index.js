@@ -20,6 +20,25 @@ const express = require('express');
 const { Readable } = require('stream'); 
 const crypto = require('crypto');
 
+// ⏱️ مهلة الانتظار الافتراضية في puppeteer هي 30 ثانية، وهي قصيرة جداً على معالج Render المجاني البطيء.
+// نرفعها إلى 5 دقائق لكل صفحة يفتحها متصفح واتساب (نفس نسخة puppeteer التي تستخدمها whatsapp-web.js).
+try {
+    const wwDir = path.dirname(require.resolve('whatsapp-web.js'));
+    const wwPuppeteer = require(require.resolve('puppeteer', { paths: [wwDir] }));
+    const origLaunch = wwPuppeteer.launch.bind(wwPuppeteer);
+    const WAIT_MS = 300000;
+    const relax = (p) => { try { p.setDefaultTimeout(WAIT_MS); p.setDefaultNavigationTimeout(WAIT_MS); } catch (e) {} };
+    wwPuppeteer.launch = async (...args) => {
+        const b = await origLaunch(...args);
+        try {
+            (await b.pages()).forEach(relax);
+            b.on('targetcreated', async (t) => { try { const p = await t.page(); if (p) relax(p); } catch (e) {} });
+        } catch (e) {}
+        return b;
+    };
+    console.log('⏱️ تم رفع مهلة انتظار متصفح واتساب إلى 5 دقائق.');
+} catch (e) { console.warn('⚠️ تعذر رفع مهلة الانتظار:', e.message); }
+
 const app = express();
 app.use(express.json());
 
