@@ -714,7 +714,17 @@ function buildInvoiceHTML(patient, result) {
 }
 
 // تشغيل متصفح إنشاء الـ PDF: على ويندوز تُحذف --single-process و--no-zygote لأنها تُسقط المتصفح الثاني
+let sharedWaBrowser = null; // متصفح واتساب نفسه، يُستعمل لإنشاء الـ PDF لتوفير الذاكرة
 async function launchPdfBrowser() {
+    try {
+        if (sharedWaBrowser && sharedWaBrowser.isConnected()) {
+            const opened = [];
+            return {
+                newPage: async () => { const p = await sharedWaBrowser.newPage(); opened.push(p); return p; },
+                close: async () => { for (const p of opened) { try { await p.close(); } catch (e) {} } }
+            };
+        }
+    } catch (e) { console.error('shared browser:', e.message); }
     const args = ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu'];
     if (process.platform !== 'win32') args.push('--single-process', '--no-zygote');
     try {
@@ -1742,6 +1752,7 @@ function readReportState() {
 }
 function writeReportState(s) {
     try { delete s.fresh; fs.writeFileSync(REPORT_STATE_FILE, JSON.stringify(s)); } catch (e) { console.error('report_state write:', e.message); }
+    persistBotState('report_state', s);
 }
 function getReportEntry(state, dateISO) {
     if (!state.reports[dateISO]) state.reports[dateISO] = { done: false, doctorsSent: [], adminsSent: [], fails: {} };
@@ -1750,6 +1761,25 @@ function getReportEntry(state, dateISO) {
 function pruneReportState(state) {
     const keys = Object.keys(state.reports).sort();
     while (keys.length > 14) delete state.reports[keys.shift()];
+}
+
+// ☁️ حفظ حالة البوت في MongoDB: ملفات Render المجانية تُمسح عند كل إعادة تشغيل
+async function persistBotState(key, value) {
+    try {
+        if (mongoose.connection.readyState !== 1) return;
+        await mongoose.connection.db.collection('bot_state').updateOne({ _id: key }, { $set: { value, updatedAt: new Date() } }, { upsert: true });
+    } catch (e) { console.error('persistBotState:', e.message); }
+}
+async function restoreBotState() {
+    try {
+        const col = mongoose.connection.db.collection('bot_state');
+        const rs = await col.findOne({ _id: 'report_state' });
+        if (rs && rs.value) { fs.writeFileSync(REPORT_STATE_FILE, JSON.stringify(rs.value)); console.log('☁️ تم استرجاع حالة التقارير من MongoDB.'); }
+        else if (fs.existsSync(REPORT_STATE_FILE)) { await persistBotState('report_state', readReportState()); }
+        const ai = await col.findOne({ _id: 'ai_info' });
+        if (ai && typeof ai.value === 'string') { fs.writeFileSync('ai_info.txt', ai.value, 'utf8'); console.log('☁️ تم استرجاع تعليمات السكرتير الذكي من MongoDB.'); }
+        else if (fs.existsSync('ai_info.txt')) { await persistBotState('ai_info', fs.readFileSync('ai_info.txt', 'utf8')); }
+    } catch (e) { console.error('restoreBotState:', e.message); }
 }
 
 // فحص حقيقي للإنترنت (أي رد من خوادم جوجل يعني أن النت يعمل)
@@ -1963,6 +1993,8 @@ function statusPage(inner) {
 }
 const errBox = () => lastError ? `<p style="color:#c0392b; direction:ltr; word-break:break-all;">${String(lastError).replace(/</g, '&lt;')}</p>` : '';
 
+app.get('/ping', (req, res) => res.status(200).send('ok'));
+
 app.get('/', (req, res) => {
     res.send(statusPage(`<h2 style="color:#168a9a;">الحالة: ${botStatus}</h2>${errBox()}<p><a href="/qr">/qr</a></p>`));
 });
@@ -2015,7 +2047,13 @@ const LITE_ARGS = (process.env.LITE_MODE === '0') ? [] : [
     '--disable-component-update',
     '--disable-domain-reliability',
     '--disable-client-side-phishing-detection',
-    '--disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints'
+    '--disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints,IsolateOrigins,site-per-process',
+    '--disable-site-isolation-trials',
+    '--renderer-process-limit=1',
+    '--aggressive-cache-discard',
+    '--disk-cache-size=1',
+    '--media-cache-size=1',
+    '--disable-ipc-flooding-protection'
 ];
 
 // حفظ جلسة واتساب: على ويندوز نستخدم LocalAuth (مجلد .wwebjs_auth على الجهاز) لأن RemoteAuth يفشل هناك (RemoteAuth.zip)
@@ -2148,6 +2186,7 @@ function startBot() {
         client.on('ready', async () => {
             console.log('\n✅ تم الربط بنجاح! البوت متصل بالواتساب وجاهز للعمل! 🚀');
             botStatus = '✅ متصل وجاهز';
+            try { sharedWaBrowser = client.pupBrowser || null; } catch (e) {}
             try {
                 if (client.pupBrowser) client.pupBrowser.on('disconnected', () => { console.error('💥 المتصفح (Chromium) انقطع/انهار - غالباً نفاد الذاكرة'); botStatus = '💥 المتصفح انهار'; });
                 if (client.pupPage) {
@@ -2167,6 +2206,7 @@ function startBot() {
 
             if (!isSystemInitialized) {
                 try { await checkAndGetGoogleAuth(); } catch (e) { lastError = 'Google auth: ' + e.message; console.error(e); }
+                await restoreBotState();
                 startSheetTracker(client);
                 schedule11PMReport(client);
                 scheduleMorningAppointments(client);
@@ -2214,7 +2254,7 @@ client.on('message_create', async msg => {
         const isSelfChat = msg.fromMe && (msg.to === msg.from || (msg.author && msg.to === msg.author));
         if (isSelfChat && msg.from && msg.from.endsWith('@c.us')) senderPhone = msg.from.split('@')[0];
 
-        const text = msg.body ? msg.body.trim() : '';
+        const text = msg.body ? msg.body.replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '').trim() : '';
 
         // 🛠️ أداة الفحص السريعة لمعرفة رقمك
         if (text === 'رقمي') {
@@ -2231,13 +2271,28 @@ client.on('message_create', async msg => {
         const botSignatures = ['الرجاء اختيار الخدمة', 'أرسل الرقم المطلوب', '💡', '✅', '❌', '📋', '🦷', '⏳', '📅', '👨‍⚕️', '🗓️', '🔤', '📝', '🔔', '📄', '📊', '🛒', '🏥', '☀️', '⚠️', '🌐', '🌙'];
         if (msg.fromMe && botSignatures.some(sig => text.includes(sig))) return;
 
-        // مرسل بمعرّف lid غير مسجّل: نحاول استخراج رقمه الحقيقي من جهة الاتصال
+        // مرسل بمعرّف lid غير مسجّل: نحاول استخراج رقمه الحقيقي بعدة طرق
         if (!USERS[senderPhone] && !msg.fromMe && (msg.author || msg.from || '').endsWith('@lid')) {
+            const tryNum = (n) => {
+                let d = String(n || '').replace(/\D/g, ''); if (!d) return null;
+                if (USERS[d]) return d;
+                const alt = swapPalPrefix(d); if (alt && USERS[alt]) return alt;
+                return null;
+            };
             try {
                 const contact = await msg.getContact();
-                const realNum = String((contact && contact.number) || '').replace(/\D/g, '');
-                if (realNum && USERS[realNum]) senderPhone = realNum;
-            } catch (e) { /* نتابع بالمعرّف كما هو */ }
+                const found = tryNum(contact && contact.number) || tryNum(contact && contact.id && contact.id.user);
+                if (found) senderPhone = found;
+            } catch (e) { console.error('lid getContact:', e.message); }
+            if (!USERS[senderPhone] && typeof client.getContactLidAndPhone === 'function') {
+                try {
+                    const lidId = (msg.author || msg.from);
+                    const res = await client.getContactLidAndPhone([lidId]);
+                    const pn = res && res[0] && res[0].pn;
+                    const found = tryNum(pn ? String(pn).split('@')[0] : '');
+                    if (found) senderPhone = found;
+                } catch (e) { console.error('lid map:', e.message); }
+            }
         }
         const currentUser = USERS[senderPhone];
         const isAdmin = (currentUser && (currentUser.permission === 'مسؤول' || currentUser.permission === 'إداري'));
@@ -2313,6 +2368,9 @@ client.on('message_create', async msg => {
         }
 
         if (!currentUser) {
+            if (!msg.fromMe && /^[اإأ]ستعلام?$/.test(text)) {
+                return msg.reply(`⚠️ رقمك غير مسجّل في النظام.\nالمعرّف الذي يقرؤه البوت:\n*${senderPhone}*\n\nأضفه إلى قائمة USERS في الكود ثم أعد تشغيل البوت.`);
+            }
             console.log('⚠️ تجاهل: المرسل غير مسجل في USERS ->', senderPhone, '| النص:', text.slice(0, 30), '(أضفه إلى USERS إن كان رقمك)');
             if (msg.fromMe) { const recipientPhone = msg.to.split('@')[0]; if (pendingAIRreplies[recipientPhone]) { clearTimeout(pendingAIRreplies[recipientPhone].timer); delete pendingAIRreplies[recipientPhone]; } return; }
             if (!text) return;
@@ -2514,7 +2572,7 @@ client.on('message_create', async msg => {
             userState[senderPhone] = 'IDLE'; delete userSearchResults[senderPhone]; return msg.reply(`✅ *المريض:* ${matches[i].name}\n📱 *الجوال:* ${matches[i].phone}\n\n💡 (أرسل "استعلام" للعودة).`);
         }
         if (userState[senderPhone] === 'WAITING_AI_INFO') {
-            fs.writeFileSync('ai_info.txt', text, 'utf8'); userState[senderPhone] = 'IDLE'; return msg.reply('✅ تم تحديث تعليمات الذكاء الاصطناعي بنجاح!\n💡 (أرسل "استعلام" للعودة).');
+            fs.writeFileSync('ai_info.txt', text, 'utf8'); persistBotState('ai_info', text); userState[senderPhone] = 'IDLE'; return msg.reply('✅ تم تحديث تعليمات الذكاء الاصطناعي بنجاح!\n💡 (أرسل "استعلام" للعودة).');
         }
 
         if (userState[senderPhone] === 'CARD_INPUT') {
