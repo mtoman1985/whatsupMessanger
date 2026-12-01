@@ -2146,7 +2146,7 @@ function startBot() {
                     '--disable-dev-shm-usage',
                     '--disable-accelerated-2d-canvas',
                     '--no-first-run',
-                    ...(process.platform === 'win32' ? [] : ['--no-zygote', '--single-process']),
+                    ...(process.platform === 'win32' ? [] : ['--no-zygote']),
                     '--disable-gpu',
                     '--disable-software-rasterizer',
                     '--mute-audio',
