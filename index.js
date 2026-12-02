@@ -2072,7 +2072,9 @@ const LITE_ARGS = (process.env.LITE_MODE === '0') ? [] : [
     '--aggressive-cache-discard',
     '--disk-cache-size=1',
     '--media-cache-size=1',
-    '--disable-ipc-flooding-protection'
+    '--disable-ipc-flooding-protection',
+    '--disable-dev-shm-usage',
+    '--single-process'
 ];
 
 // حفظ جلسة واتساب: على ويندوز نستخدم LocalAuth (مجلد .wwebjs_auth على الجهاز) لأن RemoteAuth يفشل هناك (RemoteAuth.zip)
@@ -2146,7 +2148,7 @@ function startBot() {
                     '--disable-dev-shm-usage',
                     '--disable-accelerated-2d-canvas',
                     '--no-first-run',
-                    ...(process.platform === 'win32' ? [] : ['--no-zygote']),
+                    ...(process.platform === 'win32' ? [] : ['--no-zygote', '--single-process']),
                     '--disable-gpu',
                     '--disable-software-rasterizer',
                     '--mute-audio',
@@ -2157,7 +2159,7 @@ function startBot() {
                     '--disable-translate',
                     '--metrics-recording-only',
                     '--no-default-browser-check',
-                    '--js-flags=--max-old-space-size=256',
+                    '--js-flags=--max-old-space-size=128',
                     ...LITE_ARGS
                 ],
                 timeout: 180000
